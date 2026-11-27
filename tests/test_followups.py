@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FOLLOWUPS = ROOT / "scripts" / "followups.py"
 WAKE = ROOT / "scripts" / "wake.py"
 OWNER = "4242"
+CAPTURE_LINE = r"^capture [0-9a-f]{64}$"
 CJK = re.compile(r"[一-鿿]")
 WM0 = time.time() - 3600  # a realistic cursor: recent enough for the fresh-board floor
 
@@ -610,7 +611,7 @@ class IncludeGroups(Home):
         self.assertEqual(self.wake(), "quiet")  # forum topics are off by default
         self.fu("setup", "--include-groups")
         woke = self.wake()
-        self.assertEqual(woke, "capture", f"a forum message did not wake the gate: {woke!r}")
+        self.assertRegex(woke, CAPTURE_LINE, f"a forum message did not wake the gate: {woke!r}")
 
     def test_include_groups_reads_threads_too(self):
         """Threads are group-like (several members can post), so include_groups covers them."""
@@ -632,7 +633,7 @@ class IncludeGroups(Home):
         self.assertEqual(self.wake(), "quiet")  # groups and threads are off by default
         self.fu("setup", "--include-groups")
         woke = self.wake()
-        self.assertEqual(woke, "capture", f"a thread message did not wake the gate: {woke!r}")
+        self.assertRegex(woke, CAPTURE_LINE, f"a thread message did not wake the gate: {woke!r}")
 
     def test_wake_counts_only_what_digest_reads(self):
         c = self.db()
@@ -644,7 +645,7 @@ class IncludeGroups(Home):
         sc.close()
         self.assertEqual(self.wake(), "quiet")  # only a group message: not read by default
         self.fu("setup", "--include-groups")
-        self.assertEqual(self.wake(), "capture")
+        self.assertRegex(self.wake(), CAPTURE_LINE)
 
 
 class CaptureCadence(Home):
@@ -663,9 +664,32 @@ class CaptureCadence(Home):
         c.commit()
         self.state_db([(self.now - 30, "user", "new message", OWNER)])
 
+    def test_consecutive_equal_size_capture_batches_have_distinct_wake_lines(self):
+        self.state(watermark=self.now - 60, last_capture=self.now - 3 * 3600)
+        first = self.wake()
+        sc = sqlite3.connect(self.home / "state.db")
+        self.addCleanup(sc.close)
+        insert = "INSERT INTO messages(session_id,timestamp,role,content) VALUES(?,?,?,?)"
+        session = f"s-{OWNER}-dm"
+        with sc:
+            sc.execute(insert, (session, self.now - 20, "assistant", "ignored"))
+        self.assertEqual(self.wake(), first)  # same eligible batch
+
+        # At the next eligible tick the first message has been digested. There
+        # was no intervening quiet poll to reset the monitor's previous hash.
+        with self.db() as c:
+            c.execute("UPDATE watermark SET last_ts=? WHERE surface='messages'", (self.now - 30,))
+        with sc:
+            sc.execute(insert, (session, self.now - 10, "user", "new message"))
+        second = self.wake()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.wake(), second)
+        for line in (first, second):
+            self.assertRegex(line, CAPTURE_LINE)
+
     def test_fresh_watermark_old_capture_wakes(self):
         self.state(watermark=self.now - 60, last_capture=self.now - 3 * 3600)
-        self.assertEqual(self.wake(), "capture")
+        self.assertRegex(self.wake(), CAPTURE_LINE)
 
     def test_old_watermark_recent_capture_stays_quiet(self):
         self.state(watermark=self.now - 5 * 3600, last_capture=self.now - 60)
@@ -673,7 +697,7 @@ class CaptureCadence(Home):
 
     def test_old_db_without_last_capture_falls_back_to_watermark(self):
         self.state(watermark=self.now - 3 * 3600, last_capture=None)
-        self.assertEqual(self.wake(), "capture")
+        self.assertRegex(self.wake(), CAPTURE_LINE)
 
     def test_apply_does_not_rearm_capture(self):
         # apply moves the watermark to the last message but stamps last_capture = now.
@@ -768,7 +792,7 @@ class WakeHold(Home):
             with self.subTest(hour=hour):
                 out = self.at_hour(hour)
                 if out is not None:
-                    self.assertEqual(out, "capture")
+                    self.assertRegex(out, CAPTURE_LINE)
 
     def test_day_edges_do_review(self):
         # Control: the same state at 08:xx and 22:xx is a review, so the holds above
@@ -788,7 +812,7 @@ class WakeHold(Home):
     def test_cooldown_with_capture_wakes_capture_only(self):
         self.set_last_send(30 * 60)
         self.arm_capture()
-        self.assertEqual(self.wake(), "capture")
+        self.assertRegex(self.wake(), CAPTURE_LINE)
 
     def test_cooldown_over_reviews(self):
         self.set_last_send(91 * 60)
@@ -1673,7 +1697,7 @@ class Gate(Home):
         c.commit()
         self.state_db([(now - 30, "user", "new message", OWNER)])
         self.assertEqual(self.digest()["mode"], "capture")
-        self.assertEqual(self.wake_twice(), "capture")
+        self.assertRegex(self.wake_twice(), CAPTURE_LINE)
 
     def test_wake_has_no_gate_of_its_own(self):
         src = WAKE.read_text(encoding="utf-8")
@@ -2039,7 +2063,7 @@ class WakeDigestAgree(Home):
             self.assertNotEqual(d["mode"], "review")
             self.assertTrue(due and not free, (line, d))
             self.assertIn(line[len("held "):], reasons)
-        elif line == "capture":
+        elif re.fullmatch(CAPTURE_LINE, line):
             self.assertFalse(d["may_send"], (line, d))
             self.assertEqual(free, [])
         else:
@@ -2111,4 +2135,4 @@ class WakeDigestAgree(Home):
         c.execute("INSERT INTO watermark(surface,last_ts) VALUES('messages',?)", (now - 3600,))
         c.commit()
         self.state_db([(now - 30, "user", "new message", OWNER)])
-        self.assertEqual(self.check(), "capture")
+        self.assertRegex(self.check(), CAPTURE_LINE)

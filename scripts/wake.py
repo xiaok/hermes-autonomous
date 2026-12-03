@@ -3,10 +3,10 @@
 
 Runs every few minutes with **no LLM**. Hermes' cron `monitor` hashes the exact
 bytes printed here and wakes the agent only when they differ from last time, so
-every state prints one constant line:
+unchanged inputs must print the same line:
 
 quiet                nothing to do
-capture              ≥1 new owner message and the last capture ≥ 2h ago
+capture <batch key>  ≥1 new owner message and the last capture ≥ 2h ago
 review ids 12,15     due followups that may be sent now (ids ascending)
 held night|cooling|muted   something is due but the send gate holds all of it
 
@@ -17,6 +17,7 @@ or mute.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -52,19 +53,19 @@ def owner_id() -> str:
         return ""
 
 
-def count_new_human(conn, since: float) -> int:
-    """User turns in the owner's sessions — same chat types the digest reads."""
+def new_human_batch(since: float) -> tuple[int, int | None]:
+    """Count and highest message ID among eligible user turns after the cursor."""
     state = home() / "state.db"
     if not state.exists():
-        return 0
+        return 0, None
     owner = owner_id()
     if not owner:
-        return 0
+        return 0, None
     types = chat_types()
     c = sqlite3.connect(f"file:{state}?mode=ro", uri=True, timeout=30)
     try:
         return c.execute(
-            "SELECT COUNT(*) FROM messages m JOIN sessions s ON s.id=m.session_id "
+            "SELECT COUNT(*), MAX(m.id) FROM messages m JOIN sessions s ON s.id=m.session_id "
             f"WHERE m.timestamp>? AND m.role='user' AND s.chat_type IN ({','.join('?' * len(types))}) "
             "AND s.user_id=? AND m.content NOT LIKE '[Cron delivery:%' "
             "AND m.content NOT LIKE '[INTERNAL%' AND m.content NOT LIKE '[ASYNC%' "
@@ -72,7 +73,7 @@ def count_new_human(conn, since: float) -> int:
             # a capture that digests nothing and never moves the cursor past it.
             + "AND ltrim(m.content) NOT LIKE ? " * len(NOISE),
             (since, *types, owner, *(n + "%" for n in NOISE)),
-        ).fetchone()[0]
+        ).fetchone()
     finally:
         c.close()
 
@@ -90,8 +91,11 @@ def wake_line(conn, now: float | None = None) -> str:
     if gate["may_send"]:
         return "review ids " + ",".join(str(i) for i in sorted(gate["sendable"]))
     # capture: cheap bookkeeping, never messages the user
-    if (now - last_capture) >= CAPTURE_EVERY_S and count_new_human(conn, watermark) >= MIN_NEW_MSGS:
-        return "capture"
+    if (now - last_capture) >= CAPTURE_EVERY_S:
+        count, last_id = new_human_batch(watermark)
+        if count >= MIN_NEW_MSGS:
+            key = hashlib.sha256(f"{count}:{last_id}".encode()).hexdigest()
+            return f"capture {key}"
     if gate["hold"]:
         return f"held {gate['hold']}"
     return QUIET
